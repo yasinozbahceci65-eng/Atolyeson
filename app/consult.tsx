@@ -59,33 +59,65 @@ export default function ConsultScreen() {
     const prefix = isUsta ? 'Ustaya Danışma' : 'Mimara Danışma';
     const message = `${prefix}\n\n${description.trim()}`;
 
-    // Try uploading to Storage first; if it works, send link via WhatsApp text
+    // Layer 1: upload via edge function (server-side service key, most reliable)
     try {
       let uploadBody: Blob | ArrayBuffer;
-      let photoSize = 0;
       let contentType = photoType.startsWith('image/') ? photoType : 'image/jpeg';
 
       if (Platform.OS === 'web') {
         const response = await fetch(photo);
         if (!response.ok) throw new Error('photo_fetch_failed');
         uploadBody = await response.blob();
-        photoSize = uploadBody.size;
-        if (photoSize === 0) throw new Error('empty_photo');
-        if (uploadBody.type.startsWith('image/')) contentType = uploadBody.type;
+        if (uploadBody.size === 0) throw new Error('empty_photo');
+        if ((uploadBody as Blob).type.startsWith('image/')) contentType = (uploadBody as Blob).type;
       } else {
         const localFile = new FSFile(photo);
         const bytes = await localFile.bytes();
         if (bytes.byteLength === 0) throw new Error('empty_photo');
-        photoSize = bytes.byteLength;
         uploadBody = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
       }
 
-      if (photoSize > 8 * 1024 * 1024) throw new Error('photo_too_large');
+      if ((uploadBody as Blob).size > 8 * 1024 * 1024 && uploadBody instanceof Blob) throw new Error('photo_too_large');
       if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) contentType = 'image/jpeg';
-      const extension = contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg';
-      const fileName = `consult/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.${extension}`;
 
+      const fnResponse = await fetch(`${SUPABASE_URL}/functions/v1/consult-upload`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+          'apikey': SUPABASE_ANON_KEY,
+          'Content-Type': contentType,
+        },
+        body: uploadBody as Blob,
+      });
+
+      if (fnResponse.ok) {
+        const fnData = await fnResponse.json().catch(() => null);
+        if (fnData?.url) photoUrl = fnData.url;
+      }
+    } catch {
+      // Edge function upload failed — try remaining layers
+    }
+
+    // Layer 2: direct Supabase Storage upload from the app
+    if (!photoUrl) {
       try {
+        let uploadBody: Blob | ArrayBuffer;
+        let contentType = photoType.startsWith('image/') ? photoType : 'image/jpeg';
+
+        if (Platform.OS === 'web') {
+          const response = await fetch(photo);
+          if (!response.ok) throw new Error('photo_fetch_failed');
+          uploadBody = await response.blob();
+          if ((uploadBody as Blob).type.startsWith('image/')) contentType = (uploadBody as Blob).type;
+        } else {
+          const localFile = new FSFile(photo);
+          const bytes = await localFile.bytes();
+          uploadBody = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+        }
+        if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) contentType = 'image/jpeg';
+        const extension = contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg';
+        const fileName = `consult/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.${extension}`;
+
         const { error: uploadError } = await supabase.storage
           .from('consult-photos')
           .upload(fileName, uploadBody, { contentType, cacheControl: '3600', upsert: false });
@@ -94,31 +126,12 @@ export default function ConsultScreen() {
           if (data.publicUrl) photoUrl = data.publicUrl;
         }
       } catch {}
-
-      if (!photoUrl) {
-        const storagePath = encodeURI(fileName);
-        const uploadResponse = await fetch(`${SUPABASE_URL}/storage/v1/object/consult-photos/${storagePath}`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-            'apikey': SUPABASE_ANON_KEY,
-            'Content-Type': contentType,
-            'x-upsert': 'false',
-          },
-          body: Platform.OS === 'web' ? uploadBody as Blob : (uploadBody as ArrayBuffer),
-        });
-        if (uploadResponse.ok) {
-          photoUrl = `${SUPABASE_URL}/storage/v1/object/public/consult-photos/${storagePath}`;
-        }
-      }
-    } catch {
-      // Upload failed
     }
 
     setSending(false);
 
     if (photoUrl) {
-      // Photo uploaded successfully — open WhatsApp with text + link
+      // Photo uploaded — open WhatsApp chat directly with text + link
       const fullMessage = `${message}\n\nFotoğraf Linki:\n${photoUrl}`;
       const whatsappUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(fullMessage)}`;
       try {
@@ -129,8 +142,7 @@ export default function ConsultScreen() {
           return;
         }
         const fallbackUrl = `https://api.whatsapp.com/send?phone=${WHATSAPP_NUMBER}&text=${encodeURIComponent(fullMessage)}`;
-        const canOpenFallback = await Linking.canOpenURL(fallbackUrl);
-        if (canOpenFallback) {
+        if (await Linking.canOpenURL(fallbackUrl)) {
           await Linking.openURL(fallbackUrl);
           router.back();
           return;
@@ -138,12 +150,12 @@ export default function ConsultScreen() {
       } catch {}
     }
 
-    // Fallback: share photo + text directly via native share sheet (WhatsApp will appear in the list)
+    // Layer 3: photo could not be uploaded — share it directly so the user
+    // picks WhatsApp in the share sheet; photo and text reach the chat together
     try {
-      await Share.share({
-        url: photo,
-        message,
-      });
+      await Share.share(Platform.OS === 'web'
+        ? { message }
+        : { url: photo, message });
       router.back();
     } catch {
       // Last resort: WhatsApp text only
