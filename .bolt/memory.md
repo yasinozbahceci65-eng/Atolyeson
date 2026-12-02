@@ -3,7 +3,8 @@
 ## Product intent & audience
 
 - Expo (React Native) mobile app with Supabase backend and Google OAuth authentication.
-- User communicates in Turkish; UI/interaction issues likely reported in Turkish.
+- App includes a feature that sends content (photo upload + description) directly to a WhatsApp chat at phone number `05537743488`.
+- User communicates in Turkish; UI/interaction issues reported in Turkish; user is frustrated by repeated incomplete fixes — expects exact, tested results without collateral changes.
 
 ## Brand personality & voice
 
@@ -11,18 +12,23 @@
 
 ## Visual design & UX direction
 
-- No visual/UX details inferred this turn.
+- "Gönder" button must open WhatsApp directly to the specified number's chat — no OS share sheet / share menu ever.
+- On mobile: launch WhatsApp app via direct link; on web: open WhatsApp Web link.
+- Message body should include description and uploaded photo link when upload succeeds.
+- Other screens, settings, and UI must not be touched.
 
 ## Decisions, constraints & rationale
 
-- **Supabase credentials hardcoded into app code** instead of relying on `.env`, because `.env` kept reverting to an old/default Bolt project on each session.
-- **`||` fallback for env vars does not work in Expo** — Expo bakes `process.env` at build time; old truthy string values are not `undefined`, so fallbacks never trigger.
+- **Supabase credentials hardcoded into app code** instead of `.env`, because `.env` kept reverting to an old/default Bolt project on each session.
+- **`||` fallback for env vars does not work in Expo** — Expo bakes `process.env` at build time; old truthy strings are not `undefined`, so fallbacks never trigger.
 - Correct Supabase project reference: `lamqkcipsbrelfadikxb`.
-- Symptom: Google OAuth flow sent requests to wrong Supabase project → "Invalid API key" error.
-- Only auth/connection code was modified; other screens and features left untouched.
+- Only auth/connection code and WhatsApp-send code were modified; other screens left untouched.
+- **Root cause of share menu bug**: upload-failure (or fallback) path called `Share.share`, which opens the OS share sheet instead of WhatsApp. Fix: remove `Share.share` entirely; use only direct WhatsApp URL (`wa.me/905537743488` with `?text=` for message body).
+- `Share.share` must not appear anywhere in the WhatsApp send flow.
 
 ## Open questions & assumptions
 
-- **Google OAuth provider in Supabase Dashboard** must be enabled with valid Google OAuth Client ID/Secret — user needs to verify in Dashboard → Authentication → Providers.
+- **Google OAuth provider in Supabase Dashboard** must be enabled with valid Google OAuth Client ID/Secret — verify in Dashboard → Authentication → Providers.
 - Root cause of `.env` reverting to default project is unresolved (Bolt environment behavior); workaround is hardcoding, not a true fix.
 - Whether hardcoded credentials are appropriate for production or should be migrated to a build-time config mechanism is unaddressed.
+- WhatsApp deep link behavior may vary by platform/device; assistant cannot physically test WhatsApp launch in this environment.
