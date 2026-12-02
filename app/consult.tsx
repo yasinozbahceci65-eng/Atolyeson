@@ -1,4 +1,4 @@
-import { View, Text, StyleSheet, TouchableOpacity, TextInput, Image, ScrollView, Alert, ActivityIndicator, Linking, Platform, Share } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, TextInput, Image, ScrollView, Alert, ActivityIndicator, Linking, Platform } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useState, useCallback } from 'react';
 import { ArrowLeft, Camera, Image as ImageIcon, Send, MessageCircle, X } from 'lucide-react-native';
@@ -130,42 +130,26 @@ export default function ConsultScreen() {
 
     setSending(false);
 
-    if (photoUrl) {
-      // Photo uploaded — open WhatsApp chat directly with text + link
-      const fullMessage = `${message}\n\nFotoğraf Linki:\n${photoUrl}`;
-      const whatsappUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(fullMessage)}`;
-      try {
-        const canOpen = await Linking.canOpenURL(whatsappUrl);
-        if (canOpen) {
-          await Linking.openURL(whatsappUrl);
-          router.back();
-          return;
-        }
-        const fallbackUrl = `https://api.whatsapp.com/send?phone=${WHATSAPP_NUMBER}&text=${encodeURIComponent(fullMessage)}`;
-        if (await Linking.canOpenURL(fallbackUrl)) {
-          await Linking.openURL(fallbackUrl);
-          router.back();
-          return;
-        }
-      } catch {}
-    }
+    const fullMessage = photoUrl
+      ? `${message}\n\nFotoğraf Linki:\n${photoUrl}`
+      : `${message}\n\nFotoğraf yükleme bağlantısı oluşturulamadı.`;
+    const encodedMessage = encodeURIComponent(fullMessage);
+    const whatsappUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodedMessage}`;
+    const nativeWhatsappUrl = `whatsapp://send?phone=${WHATSAPP_NUMBER}&text=${encodedMessage}`;
 
-    // Layer 3: photo could not be uploaded — share it directly so the user
-    // picks WhatsApp in the share sheet; photo and text reach the chat together
     try {
-      await Share.share(Platform.OS === 'web'
-        ? { message }
-        : { url: photo, message });
+      if (Platform.OS !== 'web') {
+        try {
+          await Linking.openURL(nativeWhatsappUrl);
+        } catch {
+          await Linking.openURL(whatsappUrl);
+        }
+      } else {
+        await Linking.openURL(whatsappUrl);
+      }
       router.back();
     } catch {
-      // Last resort: WhatsApp text only
-      const whatsappUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(message)}`;
-      try {
-        await Linking.openURL(whatsappUrl);
-        router.back();
-      } catch {
-        Alert.alert('Gönderilemedi', 'Fotoğraf gönderilemedi. Lütfen tekrar deneyin.');
-      }
+      Alert.alert('WhatsApp açılamadı', 'WhatsApp uygulaması açılamadı. Lütfen tekrar deneyin.');
     }
   };
 
