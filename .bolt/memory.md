@@ -3,32 +3,31 @@
 ## Product intent & audience
 
 - Expo (React Native) mobile app with Supabase backend and Google OAuth authentication.
-- App includes a feature that sends content (photo upload + description) directly to a WhatsApp chat at phone number `05537743488`.
-- User communicates in Turkish; UI/interaction issues reported in Turkish; user is frustrated by repeated incomplete fixes — expects exact, tested results without collateral changes.
+- Feature: "Ustaya/Mimara Danış" screen sends content (photo upload + description) directly to a WhatsApp chat at phone number `05537743488`.
+- User communicates in Turkish; expects exact, tested fixes with no collateral changes to other screens/settings.
 
 ## Brand personality & voice
 
-- Not yet inferred from design; assistant responses use direct, problem-solving tone in Turkish.
+- Not yet inferred from design; assistant uses direct, problem-solving Turkish tone.
 
 ## Visual design & UX direction
 
-- "Gönder" button must open WhatsApp directly to the specified number's chat — no OS share sheet / share menu ever.
-- On mobile: launch WhatsApp app via direct link; on web: open WhatsApp Web link.
-- Message body should include description and uploaded photo link when upload succeeds.
+- "Gönder" button must open WhatsApp directly to the specified number — no OS share sheet ever (`Share.share` banned in the send flow).
+- Message body: description plus a "Fotoğraf Linki:" line when upload succeeds; on failure previously showed "Fotoğraf yükleme bağlantısı oluşturulamadı." text.
+- Mobile: launch WhatsApp app via direct link (`wa.me/905537743488?text=...`); web: WhatsApp Web link.
 - Other screens, settings, and UI must not be touched.
 
 ## Decisions, constraints & rationale
 
-- **Supabase credentials hardcoded into app code** instead of `.env`, because `.env` kept reverting to an old/default Bolt project on each session.
-- **`||` fallback for env vars does not work in Expo** — Expo bakes `process.env` at build time; old truthy strings are not `undefined`, so fallbacks never trigger.
-- Correct Supabase project reference: `lamqkcipsbrelfadikxb`.
-- Only auth/connection code and WhatsApp-send code were modified; other screens left untouched.
-- **Root cause of share menu bug**: upload-failure (or fallback) path called `Share.share`, which opens the OS share sheet instead of WhatsApp. Fix: remove `Share.share` entirely; use only direct WhatsApp URL (`wa.me/905537743488` with `?text=` for message body).
-- `Share.share` must not appear anywhere in the WhatsApp send flow.
+- Supabase credentials hardcoded into app code (not `.env`) because `.env` kept reverting to a default Bolt project each session; `||` env fallbacks don't work in Expo (env baked at build time). Correct project ref: `lamqkcipsbrelfadikxb`.
+- Photo upload root cause: SQL-created storage bucket existed in DB but was unknown to the Storage service, so uploads failed and no link was produced.
+- Fix architecture (upload service / edge function): before upload, check bucket via Storage API and create it through the official endpoint if missing. Three-layer fallback: (1) server-side upload, (2) direct storage upload, (3) store photo in database and generate a working view link — link appended as "Fotoğraf Linki:".
+- Table RLS/access permissions verified and data API schema cache refreshed; edge function deployed and validated.
+- Only the Danış screen send flow was modified.
 
 ## Open questions & assumptions
 
-- **Google OAuth provider in Supabase Dashboard** must be enabled with valid Google OAuth Client ID/Secret — verify in Dashboard → Authentication → Providers.
-- Root cause of `.env` reverting to default project is unresolved (Bolt environment behavior); workaround is hardcoding, not a true fix.
-- Whether hardcoded credentials are appropriate for production or should be migrated to a build-time config mechanism is unaddressed.
-- WhatsApp deep link behavior may vary by platform/device; assistant cannot physically test WhatsApp launch in this environment.
+- Google OAuth provider must be enabled in Supabase Dashboard with valid Client ID/Secret — unverified.
+- `.env` reverting root cause unresolved; hardcoding is a workaround, production-appropriateness unaddressed.
+- Assistant cannot physically test WhatsApp launch or photo-link delivery on device; awaiting user confirmation that the link now appears.
+- If link still fails, presence/absence of the "bağlantı oluşturulamadı" text in the message is the diagnostic signal for where the residual fault lies.
