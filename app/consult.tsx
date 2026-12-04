@@ -128,6 +128,37 @@ export default function ConsultScreen() {
       } catch {}
     }
 
+    // Layer 3: store the photo in the consult_photos table and link to the
+    // edge function that serves it back as an image
+    if (!photoUrl) {
+      try {
+        let bytes: Uint8Array;
+        if (Platform.OS === 'web') {
+          const response = await fetch(photo);
+          if (!response.ok) throw new Error('photo_fetch_failed');
+          bytes = new Uint8Array(await response.arrayBuffer());
+        } else {
+          bytes = await new FSFile(photo).bytes();
+        }
+        if (bytes.byteLength > 0) {
+          let binary = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          const contentType = ['image/jpeg', 'image/png', 'image/webp'].includes(photoType) ? photoType : 'image/jpeg';
+          const { data: row, error: insertError } = await supabase
+            .from('consult_photos')
+            .insert({ photo_data: btoa(binary), content_type: contentType })
+            .select('id')
+            .maybeSingle();
+          if (!insertError && row?.id) {
+            photoUrl = `${SUPABASE_URL}/functions/v1/consult-upload?id=${row.id}`;
+          }
+        }
+      } catch {}
+    }
+
     setSending(false);
 
     const fullMessage = photoUrl
