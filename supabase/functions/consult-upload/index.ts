@@ -1,4 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { Client } from "npm:pg@8.13.1";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -8,7 +9,11 @@ const corsHeaders = {
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-const BUCKET_ID = "consult-photos";
+const DB_URL = Deno.env.get("SUPABASE_DB_URL") ?? "";
+// Fresh bucket name: never inserted via SQL, so the Storage service registers
+// it cleanly when created through its own API endpoint.
+const BUCKET_ID = "consult-photos2";
+const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), {
@@ -25,70 +30,124 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-// The bucket was originally created via raw SQL, which the Storage service does
-// not recognize. Creating/confirming it through the Storage API's own endpoint
-// registers it with the service.
-async function ensureBucket(): Promise<void> {
-  const authHeaders = {
-    "Authorization": `Bearer ${SERVICE_ROLE_KEY}`,
-    "apikey": SERVICE_ROLE_KEY,
-  };
-  const check = await fetch(`${SUPABASE_URL}/storage/v1/bucket/${BUCKET_ID}`, {
-    headers: authHeaders,
+async function withDb<T>(fn: (client: Client) => Promise<T>): Promise<T> {
+  const client = new Client({
+    connectionString: DB_URL,
+    ssl: DB_URL.includes("localhost") || DB_URL.includes("127.0.0.1")
+      ? false
+      : { rejectUnauthorized: false },
   });
-  if (check.ok) return;
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("db_timeout")), ms);
+  });
+  try {
+    return await Promise.race([p, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const authHeaders = () => ({
+  "Authorization": `Bearer ${SERVICE_ROLE_KEY}`,
+  "apikey": SERVICE_ROLE_KEY,
+});
+
+async function createBucket(): Promise<void> {
   await fetch(`${SUPABASE_URL}/storage/v1/bucket`, {
     method: "POST",
-    headers: { ...authHeaders, "Content-Type": "application/json" },
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify({
       id: BUCKET_ID,
       name: BUCKET_ID,
       public: true,
       file_size_limit: 8 * 1024 * 1024,
-      allowed_mime_types: ["image/jpeg", "image/png", "image/webp"],
+      allowed_mime_types: ALLOWED_TYPES,
     }),
   });
 }
 
-async function saveToTable(contentType: string, rawBody: ArrayBuffer): Promise<string | null> {
-  const insert = await fetch(`${SUPABASE_URL}/rest/v1/consult_photos`, {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${SERVICE_ROLE_KEY}`,
-      "apikey": SERVICE_ROLE_KEY,
-      "Content-Type": "application/json",
-      "Prefer": "return=representation",
-    },
-    body: JSON.stringify({
-      photo_data: toBase64(new Uint8Array(rawBody)),
-      content_type: contentType,
-    }),
-  });
-  if (!insert.ok) return null;
-  const rows = await insert.json().catch(() => null);
-  const id = rows?.[0]?.id;
-  return id ? `${SUPABASE_URL}/functions/v1/consult-upload?id=${id}` : null;
+async function uploadToStorage(rawBody: ArrayBuffer, contentType: string): Promise<string | null> {
+  const extension = contentType === "image/png" ? "png" : contentType === "image/webp" ? "webp" : "jpg";
+  const objectPath = `consult/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.${extension}`;
+  const doUpload = () =>
+    fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET_ID}/${objectPath}`, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${SERVICE_ROLE_KEY}`,
+        "apikey": SERVICE_ROLE_KEY,
+        "Content-Type": contentType,
+        "x-upsert": "false",
+      },
+      body: rawBody,
+    });
+
+  await createBucket();
+  let response = await doUpload();
+  if (!response.ok) {
+    await createBucket();
+    response = await doUpload();
+  }
+  if (!response.ok) return null;
+  return `${SUPABASE_URL}/storage/v1/object/public/${BUCKET_ID}/${objectPath}`;
 }
 
-async function serveFromTable(id: string): Promise<Response> {
-  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
-  if (!isUuid) return json(400, { error: "Gecersiz id" });
-  const rowRes = await fetch(
-    `${SUPABASE_URL}/rest/v1/consult_photos?id=eq.${id}&select=photo_data,content_type`,
-    { headers: { "Authorization": `Bearer ${SERVICE_ROLE_KEY}`, "apikey": SERVICE_ROLE_KEY } },
-  );
-  if (!rowRes.ok) return json(404, { error: "Bulunamadi" });
-  const rows = await rowRes.json().catch(() => null);
-  const row = rows?.[0];
-  if (!row?.photo_data) return json(404, { error: "Bulunamadi" });
-  const bytes = Uint8Array.from(atob(row.photo_data), (c) => c.charCodeAt(0));
-  return new Response(bytes, {
-    headers: {
-      ...corsHeaders,
-      "Content-Type": row.content_type || "image/jpeg",
-      "Cache-Control": "public, max-age=3600",
-    },
-  });
+async function saveToDb(contentType: string, rawBody: ArrayBuffer): Promise<string | null> {
+  if (!DB_URL) return null;
+  try {
+    const id = await withTimeout(
+      withDb(async (client) => {
+        const result = await client.query<{ id: string }>(
+          "INSERT INTO public.consult_photos (photo_data, content_type) VALUES ($1, $2) RETURNING id::text AS id",
+          [toBase64(new Uint8Array(rawBody)), contentType],
+        );
+        return result.rows[0]?.id ?? null;
+      }),
+      8000,
+    );
+    return id ? `${SUPABASE_URL}/functions/v1/consult-upload?id=${id}` : null;
+  } catch {
+    return null;
+  }
+}
+
+async function serveFromDb(id: string): Promise<Response> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    return json(400, { error: "Gecersiz id" });
+  }
+  if (!DB_URL) return json(503, { error: "Sunucu yapilandirmasi eksik" });
+  try {
+    const row = await withTimeout(
+      withDb(async (client) => {
+        const result = await client.query<{ photo_data: string; content_type: string }>(
+          "SELECT photo_data, content_type FROM public.consult_photos WHERE id = $1",
+          [id],
+        );
+        return result.rows[0] ?? null;
+      }),
+      8000,
+    );
+    if (!row?.photo_data) return json(404, { error: "Bulunamadi" });
+    const bytes = Uint8Array.from(atob(row.photo_data), (c) => c.charCodeAt(0));
+    return new Response(bytes, {
+      headers: {
+        ...corsHeaders,
+        "Content-Type": row.content_type || "image/jpeg",
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
+  } catch {
+    return json(500, { error: "Veritabani hatasi" });
+  }
 }
 
 Deno.serve(async (req: Request) => {
@@ -106,7 +165,7 @@ Deno.serve(async (req: Request) => {
     if (req.method === "GET") {
       const id = url.searchParams.get("id");
       if (!id) return json(400, { error: "id gerekli" });
-      return await serveFromTable(id);
+      return await serveFromDb(id);
     }
 
     if (req.method !== "POST") {
@@ -114,7 +173,7 @@ Deno.serve(async (req: Request) => {
     }
 
     const contentType = (req.headers.get("Content-Type") ?? "image/jpeg").split(";")[0].trim();
-    if (!["image/jpeg", "image/png", "image/webp"].includes(contentType)) {
+    if (!ALLOWED_TYPES.includes(contentType)) {
       return json(400, { error: "Desteklenmeyen dosya tipi" });
     }
 
@@ -124,41 +183,17 @@ Deno.serve(async (req: Request) => {
       return json(400, { error: "Dosya cok buyuk (maks 8MB)" });
     }
 
-    await ensureBucket();
-
-    const extension = contentType === "image/png" ? "png" : contentType === "image/webp" ? "webp" : "jpg";
-    const objectPath = `consult/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.${extension}`;
-
-    const uploadResponse = await fetch(
-      `${SUPABASE_URL}/storage/v1/object/${BUCKET_ID}/${objectPath}`,
-      {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${SERVICE_ROLE_KEY}`,
-          "apikey": SERVICE_ROLE_KEY,
-          "Content-Type": contentType,
-          "x-upsert": "false",
-        },
-        body: rawBody,
-      },
-    );
-
-    if (uploadResponse.ok) {
-      return json(200, {
-        success: true,
-        url: `${SUPABASE_URL}/storage/v1/object/public/${BUCKET_ID}/${objectPath}`,
-      });
+    const storageUrl = await uploadToStorage(rawBody, contentType);
+    if (storageUrl) {
+      return json(200, { success: true, url: storageUrl });
     }
 
-    // Storage service still refuses the SQL-created bucket: persist to the
-    // consult_photos table and serve it back through this function instead.
-    const tableUrl = await saveToTable(contentType, rawBody);
-    if (tableUrl) {
-      return json(200, { success: true, url: tableUrl });
+    const dbUrl = await saveToDb(contentType, rawBody);
+    if (dbUrl) {
+      return json(200, { success: true, url: dbUrl });
     }
 
-    const errText = await uploadResponse.text().catch(() => "");
-    return json(502, { error: `Yukleme basarisiz: ${uploadResponse.status}`, detail: errText.slice(0, 300) });
+    return json(502, { error: "Yukleme basarisiz" });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return json(500, { error: message });

@@ -5,7 +5,7 @@ import { ArrowLeft, Camera, Image as ImageIcon, Send, MessageCircle, X } from 'l
 import { Colors } from '@/lib/colors';
 import * as ImagePicker from 'expo-image-picker';
 import { File as FSFile } from 'expo-file-system';
-import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY } from '@/lib/supabase';
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from '@/lib/supabase';
 
 const WHATSAPP_NUMBER = '905537743488';
 
@@ -98,65 +98,48 @@ export default function ConsultScreen() {
       // Edge function upload failed — try remaining layers
     }
 
-    // Layer 2: direct Supabase Storage upload from the app
-    if (!photoUrl) {
+    // Upload via edge function (server-side service key); one retry if the
+    // first attempt drops
+    const readPhotoBytes = async (): Promise<{ body: Blob | ArrayBuffer; contentType: string }> => {
+      let contentType = photoType.startsWith('image/') ? photoType : 'image/jpeg';
+      let body: Blob | ArrayBuffer;
+      if (Platform.OS === 'web') {
+        const response = await fetch(photo);
+        if (!response.ok) throw new Error('photo_fetch_failed');
+        const blob = await response.blob();
+        if (blob.size === 0) throw new Error('empty_photo');
+        if (blob.type.startsWith('image/')) contentType = blob.type;
+        body = blob;
+      } else {
+        const localFile = new FSFile(photo);
+        const bytes = await localFile.bytes();
+        if (bytes.byteLength === 0) throw new Error('empty_photo');
+        body = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      }
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) contentType = 'image/jpeg';
+      return { body, contentType };
+    };
+
+    for (let attempt = 0; attempt < 2 && !photoUrl; attempt++) {
       try {
-        let uploadBody: Blob | ArrayBuffer;
-        let contentType = photoType.startsWith('image/') ? photoType : 'image/jpeg';
-
-        if (Platform.OS === 'web') {
-          const response = await fetch(photo);
-          if (!response.ok) throw new Error('photo_fetch_failed');
-          uploadBody = await response.blob();
-          if ((uploadBody as Blob).type.startsWith('image/')) contentType = (uploadBody as Blob).type;
-        } else {
-          const localFile = new FSFile(photo);
-          const bytes = await localFile.bytes();
-          uploadBody = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
+        const { body, contentType } = await readPhotoBytes();
+        const fnResponse = await fetch(`${SUPABASE_URL}/functions/v1/consult-upload`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+            'apikey': SUPABASE_ANON_KEY,
+            'Content-Type': contentType,
+          },
+          body: body as Blob,
+        });
+        if (fnResponse.ok) {
+          const fnData = await fnResponse.json().catch(() => null);
+          if (fnData?.url) photoUrl = fnData.url;
         }
-        if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) contentType = 'image/jpeg';
-        const extension = contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg';
-        const fileName = `consult/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.${extension}`;
-
-        const { error: uploadError } = await supabase.storage
-          .from('consult-photos')
-          .upload(fileName, uploadBody, { contentType, cacheControl: '3600', upsert: false });
-        if (!uploadError) {
-          const { data } = supabase.storage.from('consult-photos').getPublicUrl(fileName);
-          if (data.publicUrl) photoUrl = data.publicUrl;
-        }
-      } catch {}
-    }
-
-    // Layer 3: store the photo in the consult_photos table and link to the
-    // edge function that serves it back as an image
-    if (!photoUrl) {
-      try {
-        let bytes: Uint8Array;
-        if (Platform.OS === 'web') {
-          const response = await fetch(photo);
-          if (!response.ok) throw new Error('photo_fetch_failed');
-          bytes = new Uint8Array(await response.arrayBuffer());
-        } else {
-          bytes = await new FSFile(photo).bytes();
-        }
-        if (bytes.byteLength > 0) {
-          let binary = '';
-          const chunk = 0x8000;
-          for (let i = 0; i < bytes.length; i += chunk) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-          }
-          const contentType = ['image/jpeg', 'image/png', 'image/webp'].includes(photoType) ? photoType : 'image/jpeg';
-          const { data: row, error: insertError } = await supabase
-            .from('consult_photos')
-            .insert({ photo_data: btoa(binary), content_type: contentType })
-            .select('id')
-            .maybeSingle();
-          if (!insertError && row?.id) {
-            photoUrl = `${SUPABASE_URL}/functions/v1/consult-upload?id=${row.id}`;
-          }
-        }
-      } catch {}
+      } catch {
+        // retry or fall through with no link
+      }
     }
 
     setSending(false);
