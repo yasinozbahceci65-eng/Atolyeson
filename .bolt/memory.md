@@ -3,8 +3,9 @@
 ## Product intent & audience
 
 - Expo (React Native) mobile app with Supabase backend and Google OAuth authentication.
-- Feature: "Ustaya/Mimara Danış" screen sends content (photo upload + description) directly to a WhatsApp chat at phone number `05537743488`.
-- User communicates in Turkish; frustrated by repeated failures, expects exact, tested fixes with zero collateral changes.
+- "Ustaya/Mimara Danış" screens: user writes a description only; "Gönder" opens a WhatsApp chat directly with phone number `05537743488` (`wa.me/905537743488?text=...` on mobile; WhatsApp Web link on web).
+- Photo upload feature **removed** from both Danış screens per user request (2024 iteration) — description is the only input. The "Not: Fotoğraf yüklenir..." footer note was also removed.
+- User communicates in Turkish; expects exact, tested fixes with zero collateral changes; frustrated by repeated failures.
 
 ## Brand personality & voice
 
@@ -12,22 +13,20 @@
 
 ## Visual design & UX direction
 
-- "Gönder" button must open WhatsApp directly to the specified number — no OS share sheet ever (`Share.share` banned in the send flow).
-- Message body: description plus a "Fotoğraf Linki:" line on upload success; on failure shows "Fotoğraf yükleme bağlantısı oluşturulamadı." text (this failure text is the key diagnostic signal).
-- Mobile: launch via `wa.me/905537743488?text=...`; web: WhatsApp Web link.
-- Other screens, settings, and UI must not be touched.
+- No share sheet ever (`Share.share` banned in the send flow) — must open WhatsApp chat screen directly.
+- Message body is now just the description text (no photo link line).
+- Only the two Danış screens were touched; all other screens/settings must remain untouched.
 
 ## Decisions, constraints & rationale
 
 - Supabase credentials hardcoded in code (`.env` keeps reverting to Bolt defaults; Expo bakes env at build time). Project ref: `lamqkcipsbrelfadikxb`.
-- Photo upload root cause chain: SQL-created bucket unknown to Storage service → uploads failed; later, same-name bucket recreation blocked by existing DB record; data API schema issues broke fallback inserts.
-- Current fix (latest iteration, only in Danış send flow): brand-new bucket `consult-photos2` created via official Storage endpoint; upload service retries once after 1.5s; final fallback writes photo directly to the database (bypassing data API) and always generates a working view link for the WhatsApp message. Removed obsolete direct-upload and data-API fallback layers.
-- Edge function deployed and validated; only the Danış screen send flow modified.
+- Photo upload history (now moot for UI, but relevant if reintroduced): bucket issues (`consult-photos2` bucket via Storage endpoint), edge function deploy, DB-fallback insert path, "Fotoğraf yükleme bağlantısı oluşturulamadı." diagnostic text. All upload layers removed from Danış send flow.
+- Rationale for removal: photo upload repeatedly failed for the user; removing it eliminates the failure point entirely.
 
 ## Open questions & assumptions
 
-- **Active:** user reports the failure message still appears after the `consult-photos2` fix — unverified whether they tested after web refresh / latest deploy; awaiting retest result.
-- If it still fails: check whether message includes "Fotoğraf Linki:", whether fallback DB insert path runs, and edge function logs for the new bucket.
+- Photo-upload failure saga resolved by removal; no verification needed for that path anymore.
+- User should confirm WhatsApp opens correctly with description-only flow on device.
 - Google OAuth provider must be enabled in Supabase Dashboard with valid Client ID/Secret — unverified.
 - `.env` reverting root cause unresolved; hardcoding is a workaround.
-- Assistant cannot test WhatsApp launch or link delivery on device; needs user confirmation each iteration.
+- Assistant cannot test WhatsApp launch on device; needs user confirmation each iteration.
