@@ -1,11 +1,8 @@
-import { View, Text, StyleSheet, TouchableOpacity, TextInput, Image, ScrollView, Alert, ActivityIndicator, Linking, Platform } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, TextInput, ScrollView, Alert, ActivityIndicator, Linking, Platform } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useState, useCallback } from 'react';
-import { ArrowLeft, Camera, Image as ImageIcon, Send, MessageCircle, X } from 'lucide-react-native';
+import { useState } from 'react';
+import { ArrowLeft, Send, MessageCircle } from 'lucide-react-native';
 import { Colors } from '@/lib/colors';
-import * as ImagePicker from 'expo-image-picker';
-import { File as FSFile } from 'expo-file-system';
-import { SUPABASE_URL, SUPABASE_ANON_KEY } from '@/lib/supabase';
 
 const WHATSAPP_NUMBER = '905537743488';
 
@@ -13,141 +10,16 @@ export default function ConsultScreen() {
   const { type } = useLocalSearchParams<{ type: string }>();
   const router = useRouter();
   const isUsta = type === 'usta';
-  const [photo, setPhoto] = useState<string | null>(null);
-  const [photoType, setPhotoType] = useState<string>('image/jpeg');
   const [description, setDescription] = useState('');
   const [sending, setSending] = useState(false);
 
-  const pickImage = useCallback(async () => {
-    const { status } = await ImagePicker.requestCameraPermissionsAsync();
-    if (status !== 'granted') {
-      Alert.alert('İzin gerekli', 'Fotoğraf seçmek için kamera erişim izni verin');
-      return;
-    }
-    const result = await ImagePicker.launchCameraAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      quality: 0.7,
-    });
-    if (!result.canceled && result.assets[0]) {
-      setPhoto(result.assets[0].uri);
-      setPhotoType(result.assets[0].mimeType || 'image/jpeg');
-    }
-  }, []);
-
-  const pickFromGallery = useCallback(async () => {
-    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (status !== 'granted') {
-      Alert.alert('İzin gerekli', 'Galeri erişim izni verin');
-      return;
-    }
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      quality: 0.7,
-    });
-    if (!result.canceled && result.assets[0]) {
-      setPhoto(result.assets[0].uri);
-      setPhotoType(result.assets[0].mimeType || 'image/jpeg');
-    }
-  }, []);
-
   const send = async () => {
     if (!description.trim()) { Alert.alert('Uyarı', 'Lütfen açıklama yazın'); return; }
-    if (!photo) { Alert.alert('Uyarı', 'Lütfen fotoğraf yükleyin'); return; }
     setSending(true);
 
-    let photoUrl: string | null = null;
     const prefix = isUsta ? 'Ustaya Danışma' : 'Mimara Danışma';
     const message = `${prefix}\n\n${description.trim()}`;
-
-    // Layer 1: upload via edge function (server-side service key, most reliable)
-    try {
-      let uploadBody: Blob | ArrayBuffer;
-      let contentType = photoType.startsWith('image/') ? photoType : 'image/jpeg';
-
-      if (Platform.OS === 'web') {
-        const response = await fetch(photo);
-        if (!response.ok) throw new Error('photo_fetch_failed');
-        uploadBody = await response.blob();
-        if (uploadBody.size === 0) throw new Error('empty_photo');
-        if ((uploadBody as Blob).type.startsWith('image/')) contentType = (uploadBody as Blob).type;
-      } else {
-        const localFile = new FSFile(photo);
-        const bytes = await localFile.bytes();
-        if (bytes.byteLength === 0) throw new Error('empty_photo');
-        uploadBody = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-      }
-
-      if ((uploadBody as Blob).size > 8 * 1024 * 1024 && uploadBody instanceof Blob) throw new Error('photo_too_large');
-      if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) contentType = 'image/jpeg';
-
-      const fnResponse = await fetch(`${SUPABASE_URL}/functions/v1/consult-upload`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-          'apikey': SUPABASE_ANON_KEY,
-          'Content-Type': contentType,
-        },
-        body: uploadBody as Blob,
-      });
-
-      if (fnResponse.ok) {
-        const fnData = await fnResponse.json().catch(() => null);
-        if (fnData?.url) photoUrl = fnData.url;
-      }
-    } catch {
-      // Edge function upload failed — try remaining layers
-    }
-
-    // Upload via edge function (server-side service key); one retry if the
-    // first attempt drops
-    const readPhotoBytes = async (): Promise<{ body: Blob | ArrayBuffer; contentType: string }> => {
-      let contentType = photoType.startsWith('image/') ? photoType : 'image/jpeg';
-      let body: Blob | ArrayBuffer;
-      if (Platform.OS === 'web') {
-        const response = await fetch(photo);
-        if (!response.ok) throw new Error('photo_fetch_failed');
-        const blob = await response.blob();
-        if (blob.size === 0) throw new Error('empty_photo');
-        if (blob.type.startsWith('image/')) contentType = blob.type;
-        body = blob;
-      } else {
-        const localFile = new FSFile(photo);
-        const bytes = await localFile.bytes();
-        if (bytes.byteLength === 0) throw new Error('empty_photo');
-        body = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-      }
-      if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) contentType = 'image/jpeg';
-      return { body, contentType };
-    };
-
-    for (let attempt = 0; attempt < 2 && !photoUrl; attempt++) {
-      try {
-        if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
-        const { body, contentType } = await readPhotoBytes();
-        const fnResponse = await fetch(`${SUPABASE_URL}/functions/v1/consult-upload`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-            'apikey': SUPABASE_ANON_KEY,
-            'Content-Type': contentType,
-          },
-          body: body as Blob,
-        });
-        if (fnResponse.ok) {
-          const fnData = await fnResponse.json().catch(() => null);
-          if (fnData?.url) photoUrl = fnData.url;
-        }
-      } catch {
-        // retry or fall through with no link
-      }
-    }
-
-    setSending(false);
-
-    const fullMessage = photoUrl
-      ? `${message}\n\nFotoğraf Linki:\n${photoUrl}`
-      : `${message}\n\nFotoğraf yükleme bağlantısı oluşturulamadı.`;
-    const encodedMessage = encodeURIComponent(fullMessage);
+    const encodedMessage = encodeURIComponent(message);
     const whatsappUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodedMessage}`;
     const nativeWhatsappUrl = `whatsapp://send?phone=${WHATSAPP_NUMBER}&text=${encodedMessage}`;
 
@@ -161,8 +33,10 @@ export default function ConsultScreen() {
       } else {
         await Linking.openURL(whatsappUrl);
       }
+      setSending(false);
       router.back();
     } catch {
+      setSending(false);
       Alert.alert('WhatsApp açılamadı', 'WhatsApp uygulaması açılamadı. Lütfen tekrar deneyin.');
     }
   };
@@ -186,32 +60,11 @@ export default function ConsultScreen() {
             <Text style={styles.infoTitle}>{isUsta ? 'Usta ile İletişim' : 'Mimar ile İletişim'}</Text>
             <Text style={styles.infoDesc}>
               {isUsta
-                ? 'Sorunlu bölgenin fotoğrafını yükleyin ve açıklama yazın. Gönder butonuna bastığınızda fotoğraf güvenli şekilde yüklenir ve WhatsApp doğrudan açılır.'
-                : 'Proje veya tasarım sorularınızı fotoğraf ekleyerek mimara iletin. Fotoğraf linki ve açıklamanız WhatsApp mesajına eklenir.'}
+                ? 'Sorununuzu veya sorununuzu detaylıca yazın. Gönder butonuna bastığınızda mesajınız doğrudan WhatsApp üzerinden ustaya iletilir.'
+                : 'Proje veya tasarım sorularınızı detaylıca yazın. Mesajınız doğrudan WhatsApp üzerinden mimara iletilir.'}
             </Text>
           </View>
         </View>
-
-        <Text style={styles.label}>Fotoğraf Yükle *</Text>
-        {photo ? (
-          <View style={styles.photoPreview}>
-            <Image source={{ uri: photo }} style={styles.photoImage} />
-            <TouchableOpacity style={styles.photoRemove} onPress={() => setPhoto(null)}>
-              <X color={Colors.white} size={16} />
-            </TouchableOpacity>
-          </View>
-        ) : (
-          <View style={styles.photoButtons}>
-            <TouchableOpacity style={styles.photoBtn} onPress={pickImage}>
-              <Camera color={Colors.primary} size={24} />
-              <Text style={styles.photoBtnText}>Kamera ile Çek</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.photoBtn} onPress={pickFromGallery}>
-              <ImageIcon color={Colors.primary} size={24} />
-              <Text style={styles.photoBtnText}>Galeriden Seç</Text>
-            </TouchableOpacity>
-          </View>
-        )}
 
         <Text style={styles.label}>Açıklama *</Text>
         <TextInput
@@ -230,10 +83,6 @@ export default function ConsultScreen() {
             <Text style={styles.sendBtnText}>Gönder</Text>
           </>}
         </TouchableOpacity>
-
-        <Text style={styles.note}>
-          Not: Fotoğraf yüklenir ve açıklamanız fotoğraf bağlantısıyla birlikte doğrudan WhatsApp numarasına gönderilir.
-        </Text>
       </ScrollView>
     </View>
   );
@@ -258,19 +107,6 @@ const styles = StyleSheet.create({
   infoTitle: { fontFamily: 'Inter-SemiBold', fontSize: 15, color: Colors.neutral800 },
   infoDesc: { fontFamily: 'Inter-Regular', fontSize: 13, color: Colors.neutral500, marginTop: 4, lineHeight: 18 },
   label: { fontFamily: 'Inter-SemiBold', fontSize: 13, color: Colors.neutral600, marginBottom: 8, marginTop: 16 },
-  photoButtons: { flexDirection: 'row', gap: 12 },
-  photoBtn: {
-    flex: 1, backgroundColor: Colors.white, borderRadius: 12, paddingVertical: 24,
-    alignItems: 'center', justifyContent: 'center', gap: 8,
-    borderWidth: 1.5, borderColor: Colors.neutral200, borderStyle: 'dashed',
-  },
-  photoBtnText: { fontFamily: 'Inter-Medium', fontSize: 13, color: Colors.neutral600 },
-  photoPreview: { position: 'relative', borderRadius: 14, overflow: 'hidden' },
-  photoImage: { width: '100%', height: 200, borderRadius: 14 },
-  photoRemove: {
-    position: 'absolute', top: 8, right: 8, width: 28, height: 28, borderRadius: 14,
-    backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center',
-  },
   input: {
     backgroundColor: Colors.white, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 12,
     fontFamily: 'Inter-Regular', fontSize: 15, color: Colors.neutral800,
@@ -282,5 +118,4 @@ const styles = StyleSheet.create({
     paddingVertical: 16, justifyContent: 'center', alignItems: 'center', gap: 8, marginTop: 24,
   },
   sendBtnText: { fontFamily: 'Inter-SemiBold', fontSize: 16, color: Colors.white },
-  note: { fontFamily: 'Inter-Regular', fontSize: 12, color: Colors.neutral400, textAlign: 'center', marginTop: 16, lineHeight: 17 },
 });
